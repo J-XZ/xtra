@@ -1,184 +1,90 @@
-cmake_minimum_required(VERSION 3.2)
-
-# Set compilers (must be before project())
-set(CMAKE_C_COMPILER /usr/bin/clang-15)
-set(CMAKE_CXX_COMPILER /usr/bin/clang++-15)
-
-# Use the project-local vcpkg installed by scripts/setup.sh (must be before project()).
-set(XTRA_VCPKG_ROOT "${CMAKE_CURRENT_LIST_DIR}/.deps/vcpkg"
-    CACHE PATH "XTRA-local vcpkg root")
-set(CMAKE_TOOLCHAIN_FILE "${XTRA_VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake"
-    CACHE FILEPATH "Vcpkg toolchain file" FORCE)
-
-if(NOT EXISTS "${CMAKE_TOOLCHAIN_FILE}")
-    message(FATAL_ERROR
-        "Project-local vcpkg is missing. Run ./scripts/setup.sh HOST first.")
-endif()
-
-# Set vcpkg target triplet to use native version
-set(VCPKG_TARGET_TRIPLET "x64-linux-native" CACHE STRING "Vcpkg target triplet")
-set(VCPKG_OVERLAY_TRIPLETS "${CMAKE_CURRENT_LIST_DIR}/cmake/triplets"
-    CACHE PATH "XTRA vcpkg overlay triplets")
-
-project(xtra)
-
-set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
-
-# Debug/Release mode toggle
-set(DEBUG_MODE OFF)
-
-# Cache mode: NONE (no cache) | ADDRESS (address only) | FULL (address + data, default)
-if(NOT DEFINED CACHE_MODE)
-    set(CACHE_MODE "FULL")
-endif()
-if(CACHE_MODE STREQUAL "ADDRESS")
-    set(CACHE_MODE_FLAG "-DENABLE_ADDRESS_CACHE")
-elseif(CACHE_MODE STREQUAL "FULL")
-    set(CACHE_MODE_FLAG "-DENABLE_ADDRESS_CACHE -DENABLE_DATA_CACHE")
-elseif(NOT CACHE_MODE STREQUAL "NONE")
-    message(FATAL_ERROR "Invalid CACHE_MODE: ${CACHE_MODE}. Use: NONE, ADDRESS, or FULL")
-endif()
-message(STATUS "Cache mode: ${CACHE_MODE}")
-
-# LamportFast latch for non-cache-coherent CXL memory
-# Usage: cmake -DENABLE_LAMPORT_FAST=ON ..  (non-cache-coherent CXL mode)
-#        cmake -DENABLE_LAMPORT_FAST=OFF .. (hardware cache coherence mode)
-if(NOT DEFINED ENABLE_LAMPORT_FAST)
-    set(ENABLE_LAMPORT_FAST OFF)
-endif()
-if(ENABLE_LAMPORT_FAST)
-    set(LAMPORT_FAST_FLAG "-DENABLE_LAMPORT_FAST=1")
-    message(STATUS "LamportFast latch: ENABLED (non-cache-coherent CXL mode)")
-else()
-    set(LAMPORT_FAST_FLAG "-DENABLE_LAMPORT_FAST=0")
-    message(STATUS "LamportFast latch: DISABLED (hardware cache coherence mode)")
-endif()
-
-# YCSB value size configuration (optional)
-set(YCSB_VALUE_SIZE 128)
-# If not set: uses default 10 fields × 100 bytes = ~1000 bytes (backward compatible)
-# If set: uses 1 field of specified size
-# Usage: cmake -DYCSB_VALUE_SIZE=256 ..
-if(DEFINED YCSB_VALUE_SIZE)
-    message(STATUS "YCSB custom value size: ${YCSB_VALUE_SIZE} bytes (single field mode)")
-    set(YCSB_VALUE_SIZE_FLAG "-DYCSB_VALUE_SIZE=${YCSB_VALUE_SIZE}")
-else()
-    message(STATUS "YCSB default value size: ~1000 bytes (10 fields x 100 bytes, legacy mode)")
-    set(YCSB_VALUE_SIZE_FLAG "")
-endif()
-
-set(CMAKE_C_STANDARD 17)
+cmake_minimum_required(VERSION 3.22)
+include(thirdparty_libs/cxl_shm_runtime/cmake/CxlShmBuildOptions.cmake)
+include(thirdparty_libs/cxl_shm_runtime/cmake/CxlShmLatencySim.cmake)
+cxl_shm_set_common_project_defaults()
+project(xtra LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_CXX_STANDARD_REQUIRED True)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+file(MAKE_DIRECTORY "${CMAKE_SOURCE_DIR}/.cxlkv/ccache" "${CMAKE_SOURCE_DIR}/.cxlkv/tmp/ccache")
+if(CMAKE_BINARY_DIR STREQUAL "${CMAKE_SOURCE_DIR}/build/dev")
+  file(CREATE_LINK build/dev/compile_commands.json "${CMAKE_SOURCE_DIR}/compile_commands.json" SYMBOLIC)
+endif()
 
-# Conditional compilation flags based on DEBUG_MODE
-if(DEBUG_MODE)
-    message(STATUS "Building in DEBUG mode")
-    set(CMAKE_CXX_FLAGS "-pthread -Wall -fno-omit-frame-pointer -pedantic -O0 -march=native -g3 \
-                        -Wno-long-long -Wno-unused-variable -Wno-unused-but-set-variable \
-                        -Wno-variadic-macros -Wno-unused-lambda-capture -Wno-c99-extensions \
-                        -Wno-zero-length-array -Wno-deprecated-declarations ${YCSB_VALUE_SIZE_FLAG} ${CACHE_MODE_FLAG} ${LAMPORT_FAST_FLAG}"
-    )
-    set(CMAKE_EXE_LINKER_FLAGS "-O0 -no-pie -fuse-ld=lld-15")
+cxl_shm_apply_default_build_flags()
+cxl_shm_enable_latency_sim()
+enable_testing()
+add_library(colorful_thread_safe_print STATIC
+  thirdparty_libs/colorful_thread_safe_print/colorful_thread_safe_print.cc)
+target_include_directories(colorful_thread_safe_print PUBLIC
+  thirdparty_libs/colorful_thread_safe_print/include)
+set(CXL_SHM_BUILD_TESTS OFF)
+add_subdirectory(thirdparty_libs/cxl_shm_runtime)
+add_subdirectory(thirdparty_libs/cxl_vm_infra)
+if(NOT LATENCY_SIM_E2E_NDEBUG AND NOT LATENCY_SIM_VALGRIND_CHECK)
+  set(CXL_KV_BENCH_BUILD_TESTS ON CACHE BOOL "" FORCE)
 else()
-    message(STATUS "Building in RELEASE mode")
-    set(CMAKE_CXX_FLAGS "-pthread -Wall -fno-omit-frame-pointer -pedantic -O3 -march=native -DNDEBUG -g3 \
-                        -Wno-long-long -Wno-unused-variable -Wno-unused-but-set-variable \
-                        -Wno-variadic-macros -Wno-unused-lambda-capture -Wno-c99-extensions \
-                        -Wno-zero-length-array -Wno-deprecated-declarations ${YCSB_VALUE_SIZE_FLAG} ${CACHE_MODE_FLAG} ${LAMPORT_FAST_FLAG}"
-    )
-    set(CMAKE_EXE_LINKER_FLAGS "-O3 -march=native -no-pie -fuse-ld=lld-15")
+  set(CXL_KV_BENCH_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 endif()
-
-# include path
-include_directories(
-        ${CMAKE_SOURCE_DIR}
-        ${CMAKE_SOURCE_DIR}/dependencies/cxlalloc
-)
-
-find_library(jemalloc_lib jemalloc)
-
-# Find folly library from vcpkg
-find_package(folly CONFIG REQUIRED)
-
-# all misc CPP files
-file(GLOB_RECURSE MISC_CPP_FILES common/*.cpp protocol/Pasha/*.cpp protocol/SundialPasha/*.cpp protocol/TwoPLPasha/*.cpp protocol/XTRA/*.cpp core/*.cpp)
-add_library(misc_cpp STATIC ${MISC_CPP_FILES})
-target_link_libraries(misc_cpp Folly::folly)
-
-# TPCC benchmark
-add_executable(bench_tpcc bench_tpcc.cpp)
-target_link_libraries(bench_tpcc misc_cpp ${CMAKE_SOURCE_DIR}/dependencies/cxlalloc/libcxlalloc_static.a ${jemalloc_lib} Folly::folly)
-
-# YCSB benchmark
-add_executable(bench_ycsb bench_ycsb.cpp)
-target_link_libraries(bench_ycsb misc_cpp ${CMAKE_SOURCE_DIR}/dependencies/cxlalloc/libcxlalloc_static.a ${jemalloc_lib} Folly::folly)
-
-# SmallBank benchmark
-add_executable(bench_smallbank bench_smallbank.cpp)
-target_link_libraries(bench_smallbank misc_cpp ${CMAKE_SOURCE_DIR}/dependencies/cxlalloc/libcxlalloc_static.a ${jemalloc_lib} Folly::folly)
-
-set(XTRA_BENCHMARK_TARGETS
-    bench_ycsb
-    bench_tpcc
-    bench_smallbank
-)
-
-if(ENABLE_LAMPORT_FAST)
-    foreach(BENCHMARK_TARGET IN LISTS XTRA_BENCHMARK_TARGETS)
-        set_target_properties(${BENCHMARK_TARGET} PROPERTIES
-            OUTPUT_NAME "${BENCHMARK_TARGET}_nhcc")
-    endforeach()
-endif()
-
-set(XTRA_RECOVERY_LIBS misc_cpp ${CMAKE_SOURCE_DIR}/dependencies/cxlalloc/libcxlalloc_static.a
-                       ${jemalloc_lib} Folly::folly)
-add_executable(cxl_fence tools/cxl_fence.cpp)
-target_link_libraries(cxl_fence ${XTRA_RECOVERY_LIBS})
-
-foreach(workload ycsb smallbank tpcc)
-    set(target bench_${workload}_recovery_test)
-    add_executable(${target} EXCLUDE_FROM_ALL bench_${workload}.cpp)
-    target_compile_definitions(${target} PRIVATE XTRA_RECOVERY_FAULT_INJECT=1)
-    target_link_libraries(${target} ${XTRA_RECOVERY_LIBS})
+add_subdirectory(thirdparty_libs/cxl_kv_bench)
+foreach(target colorful_thread_safe_print experiment_config_dump latency_getter
+               cxl_kv_bench_common cxl_kv_bench_trace_runner cxl_kv_bench_e2e_microbench)
+  cxl_shm_enable_lto(${target})
 endforeach()
 
-add_executable(wal_frame_test EXCLUDE_FROM_ALL tests/wal_frame_test.cpp)
-target_link_libraries(wal_frame_test misc_cpp Folly::folly)
+add_library(xtra_core STATIC common/CXLMemory.cpp common/CoordDir.cpp
+  common/CXL_EBR.cpp kv/xtra_kv_engine.cc)
+target_compile_definitions(xtra_core PUBLIC ENABLE_LAMPORT_FAST=0 CACHE_MODE=NONE)
+target_include_directories(xtra_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_include_directories(xtra_core SYSTEM PUBLIC thirdparty_libs/cxl_kv_bench/include)
+target_link_libraries(xtra_core PUBLIC cxl_shm::allocator cxl_kv_bench_common)
+target_compile_options(xtra_core PRIVATE -Wall -Wextra)
+cxl_shm_enable_lto(xtra_core)
 
-# Clang-format target
-find_program(CLANG_FORMAT_EXE
-  NAMES clang-format-15 clang-format-14 clang-format
-)
-
-if(CLANG_FORMAT_EXE)
-  set(TARGET_DIRS benchmark common core protocol)
-  set(ALL_SOURCE_FILES "")
-  
-  foreach(DIR ${TARGET_DIRS})
-    file(GLOB_RECURSE DIR_FILES
-      ${CMAKE_SOURCE_DIR}/${DIR}/*.c
-      ${CMAKE_SOURCE_DIR}/${DIR}/*.cc
-      ${CMAKE_SOURCE_DIR}/${DIR}/*.cpp
-      ${CMAKE_SOURCE_DIR}/${DIR}/*.h
-      ${CMAKE_SOURCE_DIR}/${DIR}/*.hpp
-    )
-    list(APPEND ALL_SOURCE_FILES ${DIR_FILES})
+function(xtra_binary target source)
+  add_executable(${target} ${source})
+  target_link_libraries(${target} PRIVATE xtra_core ${ARGN})
+  target_compile_options(${target} PRIVATE -Wall -Wextra)
+  cxl_shm_enable_lto(${target})
+endfunction()
+foreach(role 0 1)
+  foreach(suite kv_bench latency_canary)
+    set(target vm${role}_e2e_${suite})
+    xtra_binary(${target} tools/xtra_e2e_main.cc cxl_kv_bench::e2e_microbench colorful_thread_safe_print)
+    target_compile_definitions(${target} PRIVATE E2E_VM_ROLE=${role} E2E_SUITE_NAME="${suite}")
+    if(suite STREQUAL "latency_canary")
+      target_compile_definitions(${target} PRIVATE XTRA_E2E_CANARY)
+    endif()
   endforeach()
+endforeach()
+xtra_binary(e2e_trace_runner tools/xtra_trace_main.cc cxl_kv_bench::trace_runner)
 
-  # Add root files non-recursively
-  file(GLOB ROOT_FILES
-    ${CMAKE_SOURCE_DIR}/*.c
-    ${CMAKE_SOURCE_DIR}/*.cc
-    ${CMAKE_SOURCE_DIR}/*.cpp
-    ${CMAKE_SOURCE_DIR}/*.h
-    ${CMAKE_SOURCE_DIR}/*.hpp
-  )
-  list(APPEND ALL_SOURCE_FILES ${ROOT_FILES})
-
-  add_custom_target(format
-    COMMAND ${CLANG_FORMAT_EXE} -style=file:${CMAKE_SOURCE_DIR}/.clang-format -i ${ALL_SOURCE_FILES}
-    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-    COMMENT "Running clang-format on source files"
-  )
+function(xtra_test target)
+  xtra_binary(${target} tests/${target}.cc ${ARGN})
+  add_dependencies(unit_tests ${target})
+  add_test(NAME ${target} COMMAND ${target})
+  set_tests_properties(${target} PROPERTIES TIMEOUT 240)
+endfunction()
+if(NOT LATENCY_SIM_E2E_NDEBUG)
+  add_custom_target(unit_tests)
+  if(TARGET cxl_kv_bench_tests)
+    cxl_shm_enable_lto(cxl_kv_bench_tests)
+    add_dependencies(unit_tests cxl_kv_bench_tests)
+    xtra_test(xtra_kv_unit_test cxl_kv_bench::trace_runner cxl_kv_bench::e2e_microbench)
+  endif()
+  if(LATENCY_SIM_VALGRIND_CHECK)
+    xtra_binary(xtra_latencycheck_test tests/xtra_latencycheck_test.cc)
+    add_dependencies(unit_tests xtra_latencycheck_test)
+    foreach(mode swcc_priv local)
+      add_test(NAME xtra_latencycheck_${mode}
+        COMMAND bash ${CMAKE_SOURCE_DIR}/scripts/run_xtra_latencycheck_test.sh
+                $<TARGET_FILE:xtra_latencycheck_test> ${mode})
+      set_tests_properties(xtra_latencycheck_${mode} PROPERTIES TIMEOUT 300)
+    endforeach()
+  elseif(CXL_SHM_SWCC_COHERENCE_CHECK)
+    xtra_test(xtra_swcc_coherence_test)
+  elseif(NOT CXL_SHM_ENABLE_ASAN)
+    xtra_test(xtra_latencycheck_test)
+  endif()
 endif()
