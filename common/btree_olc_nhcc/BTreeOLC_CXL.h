@@ -189,7 +189,7 @@ class BPlusTree {
   BPlusTree(CXLMemory &memory, Directory &dir)
       : memory_(memory), dir_(dir), root_(memory.bootstrap->root_swcc_offset) {
     star::Scope scope(latency_sim::ExecutionClass::kBackground);
-    if (memory.pool.is_initializer()) {
+    if (memory.fresh_init) {
       auto *raw = memory.allocator.Allocate(star::MemoryPool::kSwcc, kPageSize);
       memory.pointer_to_offset(raw, kPageSize);
       auto *leaf = new (raw) BTreeLeaf;
@@ -224,7 +224,6 @@ class BPlusTree {
     newRoot->children_[0].Store(memory_.base(), left);
     newRoot->children_[1].Store(memory_.base(), right);
     star::cxl_writeback_range_no_fence(left, kPageSize);
-    star::cxl_writeback_range_no_fence(right, kPageSize);
     star::cxl_writeback_range(newRoot, kPageSize);
     root_.AtomicStore(memory_.base(), newRoot);
   }
@@ -400,9 +399,10 @@ class BPlusTree {
                ScanBuffer &buffer, Processor &&process) {
     KeyType last;
     bool exclusive = false;
+    bool from_next = false;
     BTreeLeaf *leaf = nullptr;
-    uint64_t versionNode = 0;
     while (limit) {
+      uint64_t versionNode;
       bool restart = false;
       if (!leaf) {
         Path path;
@@ -412,6 +412,13 @@ class BPlusTree {
         }
         leaf = static_cast<BTreeLeaf *>(path.node);
         versionNode = path.versionNode;
+        from_next = false;
+      } else {
+        versionNode = leaf->readLockOrRestart(dir_, restart);
+        if (restart) {
+          yield();
+          continue;
+        }
       }
       const size_t n = leaf->getCount();
       size_t pos = leaf->lowerBound(lowKey, n, restart);
@@ -434,7 +441,7 @@ class BPlusTree {
       auto next = done || count == limit || restart ? 0 : leaf->next_.LoadOffset();
       leaf->checkOrRestart(dir_, versionNode, restart);
       if (restart) {
-        leaf = nullptr;
+        if (!from_next) leaf = nullptr;
         yield();
         continue;
       }
@@ -449,19 +456,7 @@ class BPlusTree {
         exclusive = true;
       }
       leaf = memory_.resolve<BTreeLeaf>(next, kPageSize);
-      do {
-        restart = false;
-        versionNode = leaf->readLockOrRestart(dir_, restart);
-        if (!restart) {
-          auto entries = leaf->getCount();
-          if (!entries || entries > BTreeLeaf::maxEntries) restart = true;
-          auto first = restart ? 0 : leaf->keys_[0].compare(end.empty() ? lowKey : end, restart);
-          bool past = !end.empty() && first >= 0;
-          leaf->checkOrRestart(dir_, versionNode, restart);
-          if (!restart && past) return;
-        }
-        if (restart) yield();
-      } while (restart);
+      from_next = true;
     }
   }
 

@@ -20,19 +20,29 @@ CXLMemory::CXLMemory(const MemoryConfig &c)
   static_assert(sizeof(Cursor) * 8 * 8 <= kCursorBytes);
   if (pool.is_initializer()) {
     uint64_t expected = 0;
-    CX_CHECK(bootstrap->init_state.cas(expected, 1));
+    if (bootstrap->init_state.cas(expected, 1)) fresh_init = true;
+    else CX_CHECK(expected == 2);
+  }
+  if (fresh_init) {
     slots = allocator.Allocate(MemoryPool::kHwcc, bytes);
     ebr_table = allocator.Allocate(MemoryPool::kHwcc, cxl_shm::kHwccSlabBytes);
+    latency_sim::FixedLatencyMemsetShared(hw, slots, 0, bytes);
+    latency_sim::FixedLatencyMemsetShared(hw, ebr_table, 0, sizeof(CXL_EBR::Shared) + kCursorBytes);
     auto ebr_offset = pool.hwcc_get_offset_with_addr(ebr_table);
     bootstrap->coord_dir_offset.store(pool.hwcc_get_offset_with_addr(slots));
     bootstrap->coord_dir_capacity.store(capacity);
+    bootstrap->layout_version.store(1);
+    bootstrap->key_bytes.store(c.key_bytes);
+    bootstrap->fixed_value_size.store(c.fixed_value_size);
     bootstrap->ebr_offset.store(ebr_offset);
     bootstrap->cursor_region_offset.store(ebr_offset + sizeof(CXL_EBR::Shared));
-    latency_sim::FixedLatencyMemsetShared(hw, pool.hwcc_get_addr_with_offset(
-        ebr_offset + sizeof(CXL_EBR::Shared)), 0, kCursorBytes);
   } else {
-    while (bootstrap->init_state.load() != 2) _mm_pause();
-    CX_CHECK(capacity == bootstrap->coord_dir_capacity.load());
+    if (!pool.is_initializer())
+      while (bootstrap->init_state.load() != 2) _mm_pause();
+    if (bootstrap->coord_dir_capacity.load() != capacity || bootstrap->layout_version.load() != 1 ||
+        bootstrap->key_bytes.load() != c.key_bytes ||
+        bootstrap->fixed_value_size.load() != c.fixed_value_size)
+      throw std::invalid_argument("incompatible XTRA pool layout");
     slots = pool.hwcc_get_addr_with_offset(bootstrap->coord_dir_offset.load());
     ebr_table = pool.hwcc_get_addr_with_offset(bootstrap->ebr_offset.load());
   }
@@ -40,25 +50,57 @@ CXLMemory::CXLMemory(const MemoryConfig &c)
       bootstrap->cursor_region_offset.load())) + 8 * c.node_id;
 }
 
+CXLMemory::~CXLMemory() {
+  Scope scope(latency_sim::ExecutionClass::kBackground);
+  for (uint32_t worker = 0; worker < workers_.size(); ++worker) Unregister(worker);
+}
+
 void CXLMemory::Publish() {
-  if (pool.is_initializer()) bootstrap->init_state.store(2);
+  if (fresh_init) bootstrap->init_state.store(2);
 }
 
 void CXLMemory::Register(uint32_t worker) {
-  CX_CHECK(worker < workers_.size());
-  auto &arena = workers_[worker].arena;
-  if (!arena) arena.emplace(allocator);
+  Scope scope(latency_sim::ExecutionClass::kBackground);
+  if (worker >= workers_.size() || workers_[worker].active.exchange(true, std::memory_order_acq_rel))
+    throw std::invalid_argument("invalid or active XTRA worker");
+  auto &local = workers_[worker];
+  if (local.arena) return;
+  try {
+    local.arena.emplace(allocator, false);
+    const auto slab_off = cursors_[worker].slab_offset.load();
+    const auto used = cursors_[worker].used.load();
+    if (slab_off) {
+      local.arena->Resume(resolve(slab_off, cxl_shm::kSwccSlabBytes), used);
+      local.slab_offset = slab_off;
+    }
+  } catch (...) {
+    local.arena.reset();
+    local.active.store(false, std::memory_order_release);
+    throw;
+  }
+}
+
+void CXLMemory::Unregister(uint32_t worker) {
+  Scope scope(latency_sim::ExecutionClass::kBackground);
+  if (worker >= workers_.size()) return;
+  auto &local = workers_[worker];
+  if (local.arena && local.arena->CurrentSlab()) {
+    const auto slab_off = pointer_to_offset(local.arena->CurrentSlab(), cxl_shm::kSwccSlabBytes);
+    cursors_[worker].slab_offset.store(slab_off);
+    cursors_[worker].used.store(local.arena->CurrentUsed());
+  }
+  local.active.store(false, std::memory_order_release);
 }
 
 void *CXLMemory::AllocateRow(uint32_t worker, size_t bytes) {
   auto &local = workers_[worker];
   void *p = local.arena->Allocate(bytes);
   if (p) {
-    uint64_t off = pointer_to_offset(p, bytes);
-    if (!local.slab_offset || off < local.slab_offset ||
-        off - local.slab_offset >= cxl_shm::kSwccSlabBytes) {
-      local.slab_offset = off;
-      cursors_[worker].slab_offset.store(off);
+    const uint64_t slab_off = pointer_to_offset(local.arena->CurrentSlab(), cxl_shm::kSwccSlabBytes);
+    if (slab_off != local.slab_offset) {
+      local.slab_offset = slab_off;
+      cursors_[worker].slab_offset.store(slab_off);
+      cursors_[worker].used.store(local.arena->CurrentUsed());
     }
   }
   return p;

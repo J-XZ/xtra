@@ -308,7 +308,7 @@ class CoordDir {
   explicit CoordDir(CXLMemory &memory)
       : shadow_dir(memory), memory_(memory), capacity_(memory.capacity),
         slots_(static_cast<CoordSlot *>(memory.slots)) {
-    if (memory.pool.is_initializer()) {
+    if (memory.fresh_init) {
       Scope scope(latency_sim::ExecutionClass::kBackground);
       latency_sim::FixedLatencyMemsetShared(hw, slots_, 0, capacity_ * sizeof(CoordSlot));
     }

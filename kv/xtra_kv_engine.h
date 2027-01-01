@@ -22,6 +22,7 @@ class XtraKvEngine final : public cxl_kv_bench::SharedKvEngine {
   using Table = CXLTableBTreeOLC_NHCC<MaxKeyBytes, Access>;
   using Key = FixedBytesKey<MaxKeyBytes>;
   XtraKvEngine(const MemoryConfig &config, size_t fixed_value_size);
+  ~XtraKvEngine() override;
   bool SupportsScan() const override { return true; }
   bool SupportsDelete() const override { return false; }
   uint32_t MaxWorkersPerHost() const override { return 8; }

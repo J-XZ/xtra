@@ -7,7 +7,7 @@ thread_local uint32_t CXL_EBR::worker_id_ = UINT32_MAX;
 
 CXL_EBR::CXL_EBR(CXLMemory &memory)
     : memory_(memory), shared_(static_cast<Shared *>(memory.ebr_table)) {
-  if (memory.pool.is_initializer()) {
+  if (memory.fresh_init) {
     Scope scope(latency_sim::ExecutionClass::kBackground);
     shared_->global_epoch.store(0);
     for (auto &host : shared_->cxl_ebr_meta_vec)
@@ -98,7 +98,7 @@ void CXL_EBR::enter_critical_section() {
 }
 
 void CXL_EBR::UnregisterWorkerThread() {
-  Scope scope(latency_sim::ExecutionClass::kForeground);
+  Scope scope(latency_sim::ExecutionClass::kBackground);
   leave_critical_section();
   auto &local = locals_[worker()];
   if (local.pending) {

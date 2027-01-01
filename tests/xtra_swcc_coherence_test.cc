@@ -138,6 +138,71 @@ void Node(MemoryConfig config, const Channel &sync) {
 }
 
 template <class Access>
+void PersistenceAndResume() {
+  using Engine = XtraKvEngine<32, Access>;
+  PoolFile file(32, 2, 3, !Access::local);
+  int to_child[2], to_parent[2];
+  CX_CHECK(!pipe(to_child) && !pipe(to_parent));
+  auto pid = fork();
+  CX_CHECK(pid >= 0);
+  if (!pid) {
+    close(to_child[1]);
+    close(to_parent[0]);
+    Channel sync{to_parent[1], to_child[0]};
+    file.config.node_id = 1;
+    uint64_t last = 0;
+    for (size_t first : {0, 8}) {
+      sync.wait();
+      {
+        Engine e(file.config, 32);
+        e.RegisterWorkerThread(1, 0);
+        for (size_t i = first; i < first + 8; ++i) e.Put(Key(i, 32), Key(i, 32));
+        Scope scope(fg);
+        auto &mem = XtraTestPeer::memory(e);
+        CX_CHECK(!mem.fresh_init);
+        if (!first) last = mem.pointer_to_offset(XtraTestPeer::row(e, Key(7, 32)), 64);
+        else CX_CHECK(mem.pointer_to_offset(XtraTestPeer::row(e, Key(8, 32)), 64) == last + 64);
+        mem.allocator.DrainAllCaches();
+      }
+      sync.signal();
+    }
+    _exit(0);
+  }
+  close(to_child[0]);
+  close(to_parent[1]);
+  Channel sync{to_child[1], to_parent[0]};
+  Engine e(file.config, 32);
+  e.RegisterWorkerThread(0, 0);
+  Scope scope(fg);
+  auto &a = XtraTestPeer::memory(e).allocator;
+  a.DrainAllCaches();
+  const auto before = a.GetFreeMemory(SW);
+  uint64_t after = 0;
+  for (size_t count : {8, 16}) {
+    sync.signal();
+    sync.wait();
+    a.DrainAllCaches();
+    if (count == 8) {
+      after = a.GetFreeMemory(SW);
+      CX_CHECK(after == before - cxl_shm::kSwccSlabBytes);
+    } else {
+      CX_CHECK(a.GetFreeMemory(SW) == after);
+    }
+    Rows rows;
+    e.Scan("", "", UINT64_MAX, &rows);
+    CX_CHECK(rows.size() == count);
+    for (size_t i = 0; i < count; ++i) {
+      auto key = Key(i, 32);
+      std::string out;
+      CX_CHECK(e.Get(key, &out) && out == key);
+      CX_CHECK(rows[i].first == key && rows[i].second == key);
+    }
+  }
+  int status;
+  CX_CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+template <class Access>
 void Exercise(size_t slots) {
   PoolFile file(slots, 2, 3, !Access::local);
   int to_child[2], to_parent[2];
@@ -160,6 +225,8 @@ void Exercise(size_t slots) {
 }
 
 int main() {
+  PersistenceAndResume<ShadowAccessSwccPriv>();
+  PersistenceAndResume<ShadowAccessLocal>();
   Exercise<ShadowAccessSwccPriv>(16);
   Exercise<ShadowAccessLocal>(32);
 }

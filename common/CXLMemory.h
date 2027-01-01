@@ -4,6 +4,7 @@
 #include <latency_sim/scope.h>
 
 #include <array>
+#include <atomic>
 #include <optional>
 
 #include "cxl_shm/allocator.h"
@@ -38,6 +39,9 @@ struct Bootstrap {
   alignas(64) HwWord init_state;
   alignas(64) HwWord coord_dir_offset;
   HwWord coord_dir_capacity;
+  HwWord layout_version;
+  HwWord key_bytes;
+  HwWord fixed_value_size;
   alignas(64) HwWord ebr_offset;
   alignas(64) HwWord cursor_region_offset;
   alignas(64) cxl_shm::CxlOffsetPtr<btreeolc_nhcc::NodeBase, hw> root_swcc_offset;
@@ -49,6 +53,7 @@ struct MemoryConfig {
   uint64_t hwcc_bytes, swcc_bytes, extra_swcc_bytes;
   uint32_t node_id = 0, node_count = 1;
   size_t coord_dir_capacity_override = 0;
+  size_t key_bytes = 0, fixed_value_size = 0;
 };
 
 class CXLMemory {
@@ -56,8 +61,10 @@ class CXLMemory {
   static constexpr uint64_t kMaxOffset = (1ULL << 48) - 1;
   static constexpr size_t kCursorBytes = 32 << 10;
   explicit CXLMemory(const MemoryConfig &config);
+  ~CXLMemory();
   void Publish();
   void Register(uint32_t worker);
+  void Unregister(uint32_t worker);
   void *AllocateRow(uint32_t worker, size_t bytes);
   bool SlabExhausted();
   bool PageExhausted();
@@ -91,6 +98,7 @@ class CXLMemory {
   cxl_shm::CxlMemoryPool pool;
   cxl_shm::SharedAllocator allocator;
   Bootstrap *bootstrap;
+  bool fresh_init = false;
   size_t capacity;
   void *slots;
   void *ebr_table;
@@ -98,10 +106,13 @@ class CXLMemory {
  private:
   struct alignas(64) Cursor {
     HwWord slab_offset;
+    HwWord used;
   };
+  static_assert(sizeof(Cursor) == 64);
   struct alignas(64) Worker {
     std::optional<cxl_shm::SwccBumpArena> arena;
     uint64_t slab_offset = 0;
+    std::atomic<bool> active{false};
   };
   Cursor *cursors_;
   std::array<Worker, 8> workers_;

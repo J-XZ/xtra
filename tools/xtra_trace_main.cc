@@ -1,7 +1,21 @@
+#include <charconv>
 #include <sstream>
 
 #include "tools/xtra_runner.h"
 #include "cxl_kv_bench/trace_runner.h"
+
+namespace {
+size_t OverrideBytes(const char *name, size_t fallback) {
+  const char *value = std::getenv(name);
+  if (!value || !*value) return fallback;
+  size_t bytes;
+  const auto end = value + std::strlen(value);
+  auto [ptr, ec] = std::from_chars(value, end, bytes);
+  if (ec != std::errc{} || ptr != end || !bytes)
+    throw std::invalid_argument(std::string("invalid ") + name);
+  return bytes;
+}
+}
 
 int main(int argc, char **argv) try {
   auto mode = star::ParseShadowMode(argc, argv);
@@ -15,6 +29,9 @@ int main(int argc, char **argv) try {
   auto file = star::ProjectRoot() / (path && *path ? path : "tools/trace_config_example.jsonc");
   rapidjson::Document doc;
   cxlkv_experiment_config::ParseJsoncFile(file, &doc);
+  if (doc.HasMember("key_bytes") &&
+      (!doc["key_bytes"].IsUint64() || !doc["key_bytes"].GetUint64()))
+    throw std::invalid_argument("invalid key_bytes");
   const char *flag = std::getenv("CXLKV_E2E_TRACE_SESSION");
   bool session = flag && std::string_view(flag) == "1";
   std::stringstream single;
@@ -41,8 +58,10 @@ int main(int argc, char **argv) try {
       }
     }
   }
-  size_t key_bytes = doc.HasMember("key_bytes") ? doc["key_bytes"].GetUint64() : 32;
-  if (auto *key = std::getenv("CXL_KV_BENCH_KEY_BYTES"); key && *key) key_bytes = star::Number(key);
+  size_t key_bytes = OverrideBytes("CXL_KV_BENCH_KEY_BYTES",
+                                  doc.HasMember("key_bytes") ? doc["key_bytes"].GetUint64() : 32);
+  value_bytes = OverrideBytes("CXL_KV_BENCH_VALUE_BYTES", value_bytes);
+  if (!value_bytes) throw std::invalid_argument("invalid value_bytes");
   options.barrier.base_port = phases.front().phase_barrier_base_port;
   star::PinMain(options.affinity);
   auto engine = star::OpenEngine(config, key_bytes, value_bytes, mode);

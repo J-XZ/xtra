@@ -2,6 +2,8 @@
 
 namespace star {
 namespace {
+thread_local const void *RegisteredEngine = nullptr;
+
 constexpr size_t AlignUp64(size_t n) { return (n + 63) & ~size_t(63); }
 
 size_t CheckedRowSize(size_t bytes) {
@@ -12,34 +14,52 @@ size_t CheckedRowSize(size_t bytes) {
   return header + bytes;
 }
 
-MemoryConfig CheckedConfig(const MemoryConfig &config) {
+MemoryConfig CheckedConfig(MemoryConfig config, size_t key_bytes, size_t fixed_value_size) {
   if (!config.node_count || config.node_count > 8 || config.node_id >= config.node_count)
     throw std::invalid_argument("invalid XTRA host layout");
+  config.key_bytes = key_bytes;
+  config.fixed_value_size = fixed_value_size;
   return config;
 }
 }
 
 template <size_t N, class Access>
 XtraKvEngine<N, Access>::XtraKvEngine(const MemoryConfig &config, size_t fixed_value_size)
-    : kRowBytes(CheckedRowSize(fixed_value_size)), memory_(CheckedConfig(config)),
+    : kRowBytes(CheckedRowSize(fixed_value_size)), memory_(CheckedConfig(config, N, fixed_value_size)),
       dir_(memory_), ebr_(memory_), tree_(memory_, dir_) {
   Scope scope(latency_sim::ExecutionClass::kBackground);
   memory_.Publish();
 }
 
 template <size_t N, class Access>
+XtraKvEngine<N, Access>::~XtraKvEngine() {
+  if (RegisteredEngine == this) UnregisterWorkerThread();
+}
+
+template <size_t N, class Access>
 void XtraKvEngine<N, Access>::RegisterWorkerThread(uint32_t global_id, uint32_t local_idx) {
-  if (memory_.pool.node_id() >= MaxHosts() || local_idx >= 8 || global_id >= 63 || CoordDirThreadId)
+  if (CoordDirThreadId || RegisteredEngine || memory_.pool.node_id() >= MaxHosts() ||
+      local_idx >= MaxWorkersPerHost() || global_id >= MaxTotalWorkers())
     throw std::invalid_argument("invalid XTRA worker");
   memory_.Register(local_idx);
-  ebr_.thread_init_ebr_meta(local_idx);
+  try {
+    ebr_.thread_init_ebr_meta(local_idx);
+  } catch (...) {
+    memory_.Unregister(local_idx);
+    throw;
+  }
   CoordDirThreadId = global_id + 1;
+  RegisteredEngine = this;
 }
 
 template <size_t N, class Access>
 void XtraKvEngine<N, Access>::UnregisterWorkerThread() {
+  if (!CoordDirThreadId || RegisteredEngine != this) return;
+  const uint32_t w = ebr_.worker();
   ebr_.UnregisterWorkerThread();
+  memory_.Unregister(w);
   CoordDirThreadId = 0;
+  RegisteredEngine = nullptr;
 }
 
 template <size_t N, class Access>
@@ -57,6 +77,7 @@ bool XtraKvEngine<N, Access>::read(Row *row, std::string *out) {
       dir_.validateVersionOrRestart(row, version, restart);
       if (!restart) {
         CX_CHECK(n <= kRowBytes - sizeof(Row));
+        if (!valid && out) out->clear();
         return valid;
       }
     }
@@ -69,7 +90,11 @@ bool XtraKvEngine<N, Access>::Get(std::string_view key, std::string *out) {
   Scope scope(latency_sim::ExecutionClass::kForeground);
   EbrGuard guard(ebr_);
   BTreeOLCValue result;
-  return key.size() <= N && tree_.lookup(key, result) && read(resolve(result), out);
+  if (key.empty() || key.size() > N || !tree_.lookup(key, result)) {
+    if (out) out->clear();
+    return false;
+  }
+  return read(resolve(result), out);
 }
 
 template <size_t N, class Access>
@@ -91,8 +116,8 @@ void XtraKvEngine<N, Access>::update(Row *row, std::string_view value) {
 
 template <size_t N, class Access>
 void XtraKvEngine<N, Access>::Put(std::string_view key, std::string_view value) {
-  if (key.size() > N || value.size() > kRowBytes - sizeof(Row))
-    throw std::invalid_argument("XTRA key or value too long");
+  if (key.empty() || key.size() > N || value.size() > kRowBytes - sizeof(Row))
+    throw std::invalid_argument("invalid XTRA key or value length");
   Scope scope(latency_sim::ExecutionClass::kForeground);
   EbrGuard guard(ebr_);
   BTreeOLCValue existing;
@@ -148,6 +173,10 @@ void XtraKvEngine<N, Access>::Scan(std::string_view start, std::string_view end,
   };
   preserve(start, saved_start);
   preserve(end, saved_end);
+  if (!limit || (!end.empty() && end <= start)) {
+    out->clear();
+    return;
+  }
   size_t i = 0;
   tree_.scanOCC(start, end, limit, buffers_[ebr_.worker()], [&](std::string_view key, BTreeOLCValue value) {
     if (i == out->size()) out->emplace_back();

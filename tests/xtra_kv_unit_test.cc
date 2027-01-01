@@ -291,7 +291,13 @@ void BinaryKeys() {
   PoolFile file(32, 1, 2);
   XtraKvEngine<16, ShadowAccessSwccPriv> e(file.config, 96);
   e.RegisterWorkerThread(0, 0);
-  std::vector<std::string> keys{"", std::string(1, 0), "a", std::string("a\0", 2),
+  Reject<std::invalid_argument>([&] { e.Put("", "v"); });
+  std::string out;
+  for (const auto &key : {std::string("missing"), std::string(33, 'x'), std::string()}) {
+    out = "stale";
+    CX_CHECK(!e.Get(key, &out) && out.empty());
+  }
+  std::vector<std::string> keys{std::string(1, 0), "a", std::string("a\0", 2),
                                 std::string(16, 'a'), std::string(1, char(128)), std::string(1, char(255))};
   const std::string payload(96, char(255));
   for (auto &key : keys) e.Put(key, payload);
@@ -307,6 +313,108 @@ void BinaryKeys() {
   CX_CHECK(rows.size() == 2 && rows[0].first == keys[2] && rows[1].first == keys[3]);
   e.Scan("", "", 0, &rows);
   CX_CHECK(rows.empty());
+  e.Put("k", "");
+  out = "stale";
+  CX_CHECK(e.Get("k", &out) && out.empty());
+  e.UnregisterWorkerThread();
+}
+
+void ReopenAndAutoCleanup() {
+  using Engine = XtraKvEngine<16, ShadowAccessLocal>;
+  PoolFile file(32, 1, 3, false);
+  uint64_t last, free_before;
+  {
+    Engine e(file.config, 32);
+    e.RegisterWorkerThread(0, 0);
+    for (size_t i = 0; i < 8; ++i) e.Put(Key(i, 16), Key(i, 16));
+    Scope scope(fg);
+    auto &mem = XtraTestPeer::memory(e);
+    CX_CHECK(mem.fresh_init);
+    last = mem.pointer_to_offset(XtraTestPeer::row(e, Key(7, 16)), 64);
+    mem.allocator.DrainAllCaches();
+    free_before = mem.allocator.GetFreeMemory(SW);
+  }
+  CX_CHECK(!CoordDirThreadId);
+  {
+    Engine e(file.config, 32);
+    e.RegisterWorkerThread(0, 0);
+    std::thread duplicate([&] {
+      Reject<std::invalid_argument>([&] { e.RegisterWorkerThread(1, 0); });
+      e.UnregisterWorkerThread();
+    });
+    duplicate.join();
+    for (size_t i = 8; i < 16; ++i) e.Put(Key(i, 16), Key(i, 16));
+    Scope scope(fg);
+    auto &mem = XtraTestPeer::memory(e);
+    CX_CHECK(!mem.fresh_init);
+    CX_CHECK(mem.pointer_to_offset(XtraTestPeer::row(e, Key(8, 16)), 64) == last + 64);
+    mem.allocator.DrainAllCaches();
+    CX_CHECK(mem.allocator.GetFreeMemory(SW) == free_before);
+    Rows rows;
+    e.Scan("", "", UINT64_MAX, &rows);
+    CX_CHECK(rows.size() == 16);
+    for (size_t i = 0; i < 16; ++i) {
+      auto key = Key(i, 16);
+      std::string out;
+      CX_CHECK(e.Get(key, &out) && out == key);
+      CX_CHECK(rows[i].first == key && rows[i].second == key);
+    }
+    e.UnregisterWorkerThread();
+    e.UnregisterWorkerThread();
+  }
+  Reject<std::invalid_argument>([&] { XtraKvEngine<8, ShadowAccessLocal> e(file.config, 32); });
+  Reject<std::invalid_argument>([&] { Engine e(file.config, 31); });
+}
+
+void ScanBoundariesAndConcurrentSplit() {
+  using Engine = XtraKvEngine<32, ShadowAccessLocal>;
+  constexpr size_t n = Engine::Table::BTreeLeaf::maxEntries;
+  constexpr size_t stable = 3 * n;
+  PoolFile file(1024, 1, 3, false);
+  Engine e(file.config, 32);
+  e.RegisterWorkerThread(0, 0);
+  auto put = [&](size_t i) { e.Put(Key(i, 32), Key(i, 32)); };
+  for (size_t i = 0; i < stable; ++i) put(4 * i);
+  const auto leaves = Leaves(e).size();
+  CX_CHECK(leaves > 2);
+  Rows rows;
+  const auto next = 4 * (n / 2);
+  for (auto end : {next, next - 1}) {
+    e.Scan("", Key(end, 32), UINT64_MAX, &rows);
+    CX_CHECK(rows.size() == n / 2);
+    for (size_t i = 0; i < rows.size(); ++i)
+      CX_CHECK(rows[i].first == Key(4 * i, 32) && rows[i].second == rows[i].first);
+  }
+  for (size_t end : {0, 1}) {
+    rows = {{Key(1, 32), Key(end, 32)}};
+    e.Scan(rows.front().first, rows.front().second, UINT64_MAX, &rows);
+    CX_CHECK(rows.empty());
+  }
+  std::atomic<size_t> scans{0};
+  std::atomic<bool> done{false};
+  std::thread writer([&] {
+    e.RegisterWorkerThread(1, 1);
+    for (size_t i = 0; i < stable; ++i) {
+      while (scans.load() <= i / n) _mm_pause();
+      for (size_t j = 1; j <= 3; ++j) put(4 * i + j);
+    }
+    e.UnregisterWorkerThread();
+    done.store(true);
+  });
+  do {
+    e.Scan("", "", UINT64_MAX, &rows);
+    size_t found = 0;
+    for (size_t i = 0; i < rows.size(); ++i) {
+      CX_CHECK(rows[i].first == rows[i].second);
+      CX_CHECK(!i || rows[i - 1].first < rows[i].first);
+      if (rows[i].first == Key(4 * found, 32)) ++found;
+    }
+    CX_CHECK(found == stable);
+    ++scans;
+  } while (!done.load());
+  writer.join();
+  CX_CHECK(Leaves(e).size() > leaves);
+  CheckRange(e, 4 * stable, 32);
   e.UnregisterWorkerThread();
 }
 
@@ -393,6 +501,8 @@ void Suite() {
 int main() {
   Capabilities();
   BinaryKeys();
+  ReopenAndAutoCleanup();
+  ScanBoundariesAndConcurrentSplit();
   Capacity();
   Fragmented();
   Epochs();
